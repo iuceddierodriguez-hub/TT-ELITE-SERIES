@@ -1,5 +1,6 @@
 """
 TT Elite Series v62 (POLONIA) - DeepSeek con búsqueda web
+FIX: response_format eliminado cuando se usan tools de búsqueda web.
 TODAS las credenciales se leen de variables de entorno de Render.
 Sin citas web verificadas → NO se envía pick.
 """
@@ -117,6 +118,34 @@ def parse_details(raw: str) -> dict:
         return {"legacy_text": raw}
 
 
+def extract_json_object(content: str) -> dict:
+    """Extrae el primer objeto JSON válido del texto, tolerando fences y texto extra."""
+    content = (content or "").strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:json)?\s*", "", content)
+        content = re.sub(r"\s*```\s*$", "", content)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    depth = 0
+    start = None
+    for i, ch in enumerate(content):
+        if ch == "{":
+            if start is None:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start is not None:
+                candidate = content[start:i + 1]
+                try:
+                    return json.loads(candidate)
+                except json.JSONDecodeError:
+                    start = None
+    raise ValueError("No se pudo extraer JSON válido de la respuesta")
+
+
 def verify_web_search_support() -> bool:
     if not deepseek_client:
         return False
@@ -152,7 +181,7 @@ Reglas:
 7. Categorías: FIJO_ALTO | VALOR_ESTILO | RIESGO_FATIGA | AJUSTADO | EVITAR.
 8. SIEMPRE incluye "citas" con las URLs consultadas. Sin citas, el análisis es INVÁLIDO.
 
-Devuelve SOLO JSON válido."""
+Devuelve SOLO JSON válido, sin markdown, sin texto adicional."""
 
 ANALYSIS_PROMPT = """Analiza este partido de TT Elite Series usando búsqueda web.
 
@@ -201,15 +230,12 @@ def analizar_partido(player1: str, player2: str, event_ts: int = None):
                 {"role": "user", "content": prompt},
             ],
             temperature=0.1,
-            max_tokens=1000,
-            response_format={"type": "json_object"},
+            max_tokens=1500,
+            # ⚠️ SIN response_format: DeepSeek solo admite "text" con tools de búsqueda web
             tools=[{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
         )
-        content = resp.choices[0].message.content.strip()
-        if content.startswith("```"):
-            content = re.sub(r"^```(?:json)?\s*", "", content)
-            content = re.sub(r"\s*```$", "", content)
-        data = json.loads(content)
+        content = resp.choices[0].message.content or ""
+        data = extract_json_object(content)
 
         ganador_raw = str(data.get("ganador", "")).strip()
         prob = max(40, min(95, int(data.get("prob_ganador", 55))))
