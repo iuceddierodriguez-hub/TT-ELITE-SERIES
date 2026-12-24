@@ -1,6 +1,6 @@
 """
 TT Elite Series v62 (POLONIA) - DeepSeek con búsqueda web
-FIX: response_format eliminado cuando se usan tools de búsqueda web.
+FIX warning PTBUserWarning: asyncio.create_task en post_init.
 TODAS las credenciales se leen de variables de entorno de Render.
 Sin citas web verificadas → NO se envía pick.
 """
@@ -569,7 +569,11 @@ async def post_init(app: Application):
     else:
         log.warning("⚠️ Búsqueda web NO soportada. Bot en MODO SEGURO: no enviará picks.")
     await asyncio.to_thread(fetch_fixtures_only)
-    app.create_task(monitor_loop(app))
+    # ✅ Fix PTBUserWarning: usar asyncio.create_task y guardar referencia en bot_data
+    #    para que el garbage collector no la elimine mientras corre
+    task = asyncio.create_task(monitor_loop(app))
+    app.bot_data["monitor_task"] = task
+    log.info("Tarea monitor_loop iniciada en background")
 
 
 def main():
