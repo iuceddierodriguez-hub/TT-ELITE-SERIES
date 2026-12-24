@@ -1,10 +1,17 @@
 """
 TT Elite Series v62 (POLONIA) - DeepSeek con búsqueda web
-REGLA DURA: sin citas web → el pick NO se envía.
-Al arranque verifica que la API soporte tools de búsqueda. Si no, modo seguro (no envía picks).
+TODAS las credenciales se leen de variables de entorno de Render.
+Sin citas web verificadas → NO se envía pick.
 """
 
-import asyncio, json, logging, os, re, sqlite3, threading, time
+import asyncio
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,26 +21,20 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 from openai import OpenAI
 
-# ============================================================
-# ⬇️⬇️⬇️  API KEY DEEPSEEK (cámbiala cuando revoques la actual)  ⬇️⬇️⬇️
-# ============================================================
-DEEPSEEK_API_KEY = "sk-4ae49b904d604ef7a54816b9b50eb16f"
-# ============================================================
-# ⬆️⬆️⬆️  API KEY DEEPSEEK  ⬆️⬆️⬆️
-# ============================================================
-
+# ---------------- CONFIG DESDE VARIABLES DE ENTORNO (Render) ----------------
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 deepseek_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL) if DEEPSEEK_API_KEY else None
 
-WEB_SEARCH_OK = False   # se determina al arranque con verify_web_search_support()
+WEB_SEARCH_OK = False
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
-DB_PATH = "tt_elite_v62.db"
+DB_PATH = os.getenv("DB_PATH", "tt_elite_v62.db")
 
 LEAD_MIN = 35
 MIN_LEAD_MIN = 5
@@ -43,15 +44,18 @@ MIN_PROB_SEND = int(os.getenv("MIN_PROB_SEND", "58"))
 
 TZ = ZoneInfo("America/Bogota")
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
-                    format="%(asctime)s | %(levelname)s | %(message)s")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+for noisy in ("httpx", "httpcore", "urllib3"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("TT_ELITE")
 
 web = Flask(__name__)
 started_at = time.time()
 
 
-# ---------------- DB ----------------
 @contextmanager
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=20)
@@ -113,9 +117,7 @@ def parse_details(raw: str) -> dict:
         return {"legacy_text": raw}
 
 
-# ---------------- SELF-TEST DE BÚSQUEDA WEB ----------------
 def verify_web_search_support() -> bool:
-    """Prueba si la API acepta tools de búsqueda web. Si no, el bot entra en modo seguro."""
     if not deepseek_client:
         return False
     try:
@@ -127,15 +129,13 @@ def verify_web_search_support() -> bool:
             tools=[{"type": "deepseek_web_search"}],
         )
         content = (resp.choices[0].message.content or "").strip()
-        log.info("✅ Búsqueda web soportada. Respuesta muestra: %s", content[:120])
+        log.info("✅ Búsqueda web soportada. Muestra: %s", content[:120])
         return True
     except Exception as e:
-        err = str(e).lower()
         log.warning("⚠️ Búsqueda web NO soportada por la API: %s", str(e)[:250])
         return False
 
 
-# ---------------- DEEPSEEK ----------------
 SYSTEM_PROMPT = """Eres analista jefe de tenis de mesa especializado en TT Elite Series (Polonia).
 
 TU ÚNICA FUENTE DE DATOS ES LA BÚSQUEDA WEB. Si no encuentras datos reales, debes decirlo.
@@ -261,10 +261,10 @@ def analizar_partido(player1: str, player2: str, event_ts: int = None):
         return player1, 5.0, 55, json.dumps(fb), player1
 
 
-# ---------------- CARGA PARTIDOS ----------------
 def cargar_partidos_desde_txt():
     archivo = "partidos.txt"
     if not os.path.exists(archivo):
+        log.warning("No existe partidos.txt en el repo")
         return []
     out = []
     hoy = datetime.now(TZ)
@@ -309,7 +309,6 @@ def fetch_fixtures_only():
     log.info("Cartelera cargada: %s eventos", len(items))
 
 
-# ---------------- SELECCIÓN ----------------
 def select_best_pick_for_current_blocks():
     if not WEB_SEARCH_OK:
         log.warning("Modo seguro: búsqueda web no soportada, no se generan picks.")
@@ -376,7 +375,6 @@ def select_best_pick_for_current_blocks():
     return best, flow, prob
 
 
-# ---------------- MENSAJE ----------------
 def format_message(p, flow, mins, prob):
     ko = datetime.fromtimestamp(p["start_ts"], TZ).strftime("%I:%M %p").lstrip("0")
     parsed = parse_details(p.get("details", ""))
@@ -454,19 +452,17 @@ async def monitor_loop(app: Application):
         await asyncio.sleep(POLL_SECONDS)
 
 
-# ---------------- COMANDOS ----------------
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🏓 <b>Bot TT Elite v62 - DeepSeek web</b>\n\n"
-        "• /partidos\n• /estado\n• /resumen\n• /test\n• /analizar A vs B\n• /websupport (test búsqueda web)",
+        "• /partidos\n• /estado\n• /test\n• /websupport\n• /analizar A vs B",
         parse_mode="HTML")
 
 
 async def cmd_test(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    ds = "✅ conectado" if deepseek_client else "⚠️ sin key"
     ws = "✅ soportada" if WEB_SEARCH_OK else "⚠️ NO soportada (modo seguro)"
     await update.message.reply_text(
-        f"✅ v62\nDeepSeek: {ds}\nBúsqueda web: {ws}\nRegla: sin citas → no se envía pick",
+        f"✅ v62\nDeepSeek: ✅ conectado\nBúsqueda web: {ws}\nRegla: sin citas → no se envía pick",
         parse_mode="HTML")
 
 
@@ -487,19 +483,6 @@ async def cmd_estado(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🟢 v62 activo\nPartidos futuros: {n}\nModo: {'normal' if WEB_SEARCH_OK else 'SEGURO (no envía picks)'}",
         parse_mode="HTML")
-
-
-async def cmd_resumen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    init_db()
-    with db() as c:
-        rows = c.execute("SELECT flow, COUNT(*) n, SUM(hit) h FROM picks GROUP BY flow").fetchall()
-    if not rows:
-        await update.message.reply_text("Sin picks aún")
-        return
-    lines = ["📈 <b>Rendimiento v62</b>"]
-    for r in rows:
-        lines.append(f"• {r['flow']}: {r['h'] or 0}/{r['n']}")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 async def cmd_partidos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -536,7 +519,6 @@ async def cmd_analizar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, parse_mode="HTML")
 
 
-# ---------------- WEB ----------------
 @web.get("/")
 def home():
     return "TT Elite v62 Activo", 200
@@ -559,22 +541,23 @@ async def post_init(app: Application):
     if WEB_SEARCH_OK:
         log.info("✅ Búsqueda web OK. Bot en modo normal.")
     else:
-        log.warning("⚠️ Búsqueda web NO soportada. Bot en MODO SEGURO: no enviará picks hasta que la API la acepte.")
+        log.warning("⚠️ Búsqueda web NO soportada. Bot en MODO SEGURO: no enviará picks.")
     await asyncio.to_thread(fetch_fixtures_only)
     app.create_task(monitor_loop(app))
 
 
 def main():
-    if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Falta TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID")
-    if not deepseek_client:
-        raise RuntimeError("❌ Falta la API KEY de DeepSeek.")
+    if not TOKEN:
+        raise RuntimeError("❌ Falta TELEGRAM_BOT_TOKEN en Render → Environment")
+    if not CHAT_ID:
+        raise RuntimeError("❌ Falta TELEGRAM_CHAT_ID en Render → Environment")
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("❌ Falta DEEPSEEK_API_KEY en Render → Environment")
     init_db()
     threading.Thread(target=run_web, daemon=True).start()
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
     for name, fn in [("start", cmd_start), ("test", cmd_test), ("websupport", cmd_websupport),
-                     ("estado", cmd_estado), ("resumen", cmd_resumen),
-                     ("partidos", cmd_partidos), ("analizar", cmd_analizar)]:
+                     ("estado", cmd_estado), ("partidos", cmd_partidos), ("analizar", cmd_analizar)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(button_callback))
     log.info("Iniciando TT Elite v62")
