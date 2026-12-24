@@ -1,6 +1,7 @@
 """
-TT Elite Series v62 (POLONIA) - DeepSeek con búsqueda web nativa
-REGLA DURA: si el modelo no devuelve citas web, el pick NO se envía.
+TT Elite Series v62 (POLONIA) - DeepSeek con búsqueda web
+REGLA DURA: sin citas web → el pick NO se envía.
+Al arranque verifica que la API soporte tools de búsqueda. Si no, modo seguro (no envía picks).
 """
 
 import asyncio, json, logging, os, re, sqlite3, threading, time
@@ -14,21 +15,22 @@ from telegram.ext import Application, ApplicationBuilder, CommandHandler, Callba
 from openai import OpenAI
 
 # ============================================================
-# ⬇️⬇️⬇️  PEGA TU API KEY DE DEEPSEEK AQUÍ  ⬇️⬇️⬇️
+# ⬇️⬇️⬇️  API KEY DEEPSEEK (cámbiala cuando revoques la actual)  ⬇️⬇️⬇️
 # ============================================================
-DEEPSEEK_API_KEY = "sk-PEGA-TU-CLAVE-AQUI"
+DEEPSEEK_API_KEY = "sk-4ae49b904d604ef7a54816b9b50eb16f"
 # ============================================================
-# ⬆️⬆️⬆️  PEGA TU API KEY DE DEEPSEEK AQUÍ  ⬆️⬆️⬆️
+# ⬆️⬆️⬆️  API KEY DEEPSEEK  ⬆️⬆️⬆️
 # ============================================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-# Modelo con búsqueda web nativa (V4.1-Flash)
-DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 deepseek_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL) if DEEPSEEK_API_KEY else None
+
+WEB_SEARCH_OK = False   # se determina al arranque con verify_web_search_support()
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "120"))
 DB_PATH = "tt_elite_v62.db"
@@ -48,6 +50,7 @@ log = logging.getLogger("TT_ELITE")
 web = Flask(__name__)
 started_at = time.time()
 
+
 # ---------------- DB ----------------
 @contextmanager
 def db():
@@ -58,6 +61,7 @@ def db():
         conn.commit()
     finally:
         conn.close()
+
 
 def init_db():
     with db() as c:
@@ -72,6 +76,7 @@ def init_db():
             hit INTEGER, details TEXT, hour_block TEXT)""")
         c.execute("CREATE TABLE IF NOT EXISTS extra_chats (chat_id TEXT PRIMARY KEY)")
 
+
 def get_all_chat_ids():
     init_db()
     targets = {c.strip() for c in CHAT_ID.split(",") if c.strip()}
@@ -81,21 +86,23 @@ def get_all_chat_ids():
                 targets.add(str(r["chat_id"]).strip())
     return list(targets)
 
+
 def block_already_sent(hour_block):
     with db() as c:
         r = c.execute("SELECT COUNT(*) FROM picks WHERE hour_block=?", (hour_block,)).fetchone()
         return r[0] > 0 if r else False
 
+
 def get_fatigue_context(player: str, event_ts: int) -> int:
     if not event_ts:
         return 0
     with db() as c:
-        rows = c.execute("""
-            SELECT DISTINCT start_ts FROM fixtures
-            WHERE LOWER(player1)=? OR LOWER(player2)=?
-        """, (player.lower(), player.lower())).fetchall()
+        rows = c.execute("""SELECT DISTINCT start_ts FROM fixtures
+            WHERE LOWER(player1)=? OR LOWER(player2)=?""",
+            (player.lower(), player.lower())).fetchall()
     near = [r["start_ts"] for r in rows if abs(r["start_ts"] - event_ts) <= 3600]
     return max(0, len(near) - 1)
+
 
 def parse_details(raw: str) -> dict:
     if not raw:
@@ -105,32 +112,52 @@ def parse_details(raw: str) -> dict:
     except Exception:
         return {"legacy_text": raw}
 
-# ---------------- DEEPSEEK CON BÚSQUEDA WEB ----------------
+
+# ---------------- SELF-TEST DE BÚSQUEDA WEB ----------------
+def verify_web_search_support() -> bool:
+    """Prueba si la API acepta tools de búsqueda web. Si no, el bot entra en modo seguro."""
+    if not deepseek_client:
+        return False
+    try:
+        resp = deepseek_client.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            messages=[{"role": "user", "content": "Busca en la web información sobre 'TT Elite Series Polonia tenis de mesa' y dime en una frase qué encuentras."}],
+            temperature=0.1,
+            max_tokens=200,
+            tools=[{"type": "deepseek_web_search"}],
+        )
+        content = (resp.choices[0].message.content or "").strip()
+        log.info("✅ Búsqueda web soportada. Respuesta muestra: %s", content[:120])
+        return True
+    except Exception as e:
+        err = str(e).lower()
+        log.warning("⚠️ Búsqueda web NO soportada por la API: %s", str(e)[:250])
+        return False
+
+
+# ---------------- DEEPSEEK ----------------
 SYSTEM_PROMPT = """Eres analista jefe de tenis de mesa especializado en TT Elite Series (Polonia).
 
 TU ÚNICA FUENTE DE DATOS ES LA BÚSQUEDA WEB. Si no encuentras datos reales, debes decirlo.
-NO inventes marcadores H2H, fechas ni estadísticas. Si no hay datos verificables, responde:
-"h2h_actual": "sin dato verificado en web" y "confianza_datos": "baja".
+NO inventes marcadores H2H, fechas ni estadísticas. Si no hay datos verificables:
+  "h2h_actual": "sin dato verificado en web", "confianza_datos": "baja", "citas": [].
 
 Reglas:
 1. Ignora cuotas de casas de apuestas. Solo datos estadísticos puros.
 2. H2H solo si es de los últimos 14 días (o temporada actual). Si no, "sin dato reciente".
 3. Analiza estilo de juego, cierre de sets (10-10), resistencia en 5to set.
-4. Fatiga: usa el contexto de partidos acumulados. Si 2+ partidos en 60 min, marca RIESGO_FATIGA.
+4. Fatiga: usa el contexto de partidos acumulados.
 5. Forma reciente > ranking histórico.
 6. Sin superioridad clara → prob 50-55%.
 7. Categorías: FIJO_ALTO | VALOR_ESTILO | RIESGO_FATIGA | AJUSTADO | EVITAR.
-8. Incluye SIEMPRE una lista "citas" con las URLs que consultaste. Si no hay citas, el análisis se considera NO VÁLIDO.
+8. SIEMPRE incluye "citas" con las URLs consultadas. Sin citas, el análisis es INVÁLIDO.
 
 Devuelve SOLO JSON válido."""
 
 ANALYSIS_PROMPT = """Analiza este partido de TT Elite Series usando búsqueda web.
 
 JUGADORES: {p1} vs {p2}
-
-CONTEXTO DE FATIGA (calculado del calendario):
-- {p1}: {n1} partido(s) adicional(es) en ±60 min
-- {p2}: {n2} partido(s) adicional(es) en ±60 min
+FATIGA: {p1}: {n1} partido(s) extra en ±60 min | {p2}: {n2} partido(s) extra en ±60 min
 
 Busca en la web: H2H reciente, forma actual, estilo de cada jugador.
 Devuelve SOLO este JSON (sin markdown):
@@ -141,20 +168,25 @@ Devuelve SOLO este JSON (sin markdown):
   "estilo_choque": "resumen 1-2 frases",
   "estilo_p1": "ofensivo/defensivo/control/intercambio",
   "estilo_p2": "ofensivo/defensivo/control/intercambio",
-  "fatiga": "estado fatiga/descanso concreto",
-  "h2h_actual": "último H2H relevante (fecha+marcador) o 'sin dato verificado en web'",
+  "fatiga": "estado fatiga/descanso",
+  "h2h_actual": "último H2H relevante o 'sin dato verificado en web'",
   "forma_p1": "resumen forma reciente de {p1}",
   "forma_p2": "resumen forma reciente de {p2}",
   "categoria": "FIJO_ALTO|VALOR_ESTILO|RIESGO_FATIGA|AJUSTADO|EVITAR",
-  "razon_clave": "una frase con argumento decisivo",
+  "razon_clave": "una frase decisiva",
   "confianza_datos": "alta|media|baja",
   "citas": ["https://..."]
 }}
 """
 
+
 def analizar_partido(player1: str, player2: str, event_ts: int = None):
     if not deepseek_client:
-        fb = {"categoria": "EVITAR", "razon_clave": "DEEPSEEK_API_KEY no configurada", "confianza_datos": "baja", "citas": []}
+        fb = {"categoria": "EVITAR", "razon_clave": "Sin API key", "confianza_datos": "baja", "citas": []}
+        return player1, 5.0, 55, json.dumps(fb), player1
+    if not WEB_SEARCH_OK:
+        fb = {"categoria": "EVITAR", "razon_clave": "Búsqueda web no soportada; modo seguro",
+              "confianza_datos": "baja", "citas": []}
         return player1, 5.0, 55, json.dumps(fb), player1
 
     n1 = get_fatigue_context(player1, event_ts or 0)
@@ -171,10 +203,7 @@ def analizar_partido(player1: str, player2: str, event_ts: int = None):
             temperature=0.1,
             max_tokens=1000,
             response_format={"type": "json_object"},
-            tools=[
-                {"type": "deepseek_web_search"},
-                {"type": "deepseek_read_url"},
-            ],
+            tools=[{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
         )
         content = resp.choices[0].message.content.strip()
         if content.startswith("```"):
@@ -198,11 +227,10 @@ def analizar_partido(player1: str, player2: str, event_ts: int = None):
             citas = []
         citas = [c for c in citas if isinstance(c, str) and c.startswith("http")]
 
-        # REGLA DURA: sin citas → confianza baja y no se envía como pick fuerte
         if not citas:
             cat = "EVITAR"
             data["confianza_datos"] = "baja"
-            data["razon_clave"] = "Sin citas web verificables; datos no confirmados"
+            data["razon_clave"] = "Sin citas web verificables"
 
         rating = round(5.0 + (prob - 50) / 10.0, 1)
         details = {
@@ -228,11 +256,12 @@ def analizar_partido(player1: str, player2: str, event_ts: int = None):
 
     except Exception as e:
         log.warning("DS-web error %s vs %s: %s", player1, player2, e)
-        fb = {"categoria": "EVITAR", "razon_clave": f"Error búsqueda web: {str(e)[:100]}",
+        fb = {"categoria": "EVITAR", "razon_clave": f"Error: {str(e)[:100]}",
               "confianza_datos": "baja", "citas": []}
         return player1, 5.0, 55, json.dumps(fb), player1
 
-# ---------------- CARGA DE PARTIDOS ----------------
+
+# ---------------- CARGA PARTIDOS ----------------
 def cargar_partidos_desde_txt():
     archivo = "partidos.txt"
     if not os.path.exists(archivo):
@@ -269,6 +298,7 @@ def cargar_partidos_desde_txt():
             })
     return out
 
+
 def fetch_fixtures_only():
     init_db()
     items = cargar_partidos_desde_txt()
@@ -278,12 +308,12 @@ def fetch_fixtures_only():
                       (it["id"], it["player1"], it["player2"], it["timestamp"], it["hour_block"]))
     log.info("Cartelera cargada: %s eventos", len(items))
 
-def resolve_results():
-    log.debug("resolve_results pendiente de scraper real")
-    return
 
-# ---------------- SELECCIÓN (solo picks con citas) ----------------
+# ---------------- SELECCIÓN ----------------
 def select_best_pick_for_current_blocks():
+    if not WEB_SEARCH_OK:
+        log.warning("Modo seguro: búsqueda web no soportada, no se generan picks.")
+        return None, None, 0
     init_db()
     now = int(time.time())
     with db() as c:
@@ -322,14 +352,13 @@ def select_best_pick_for_current_blocks():
             parsed = parse_details(details)
             cat = parsed.get("categoria", "EVITAR")
             citas = parsed.get("citas", [])
-            # REGLA DURA: sin citas → no se considera válido
             if cat == "EVITAR" or prob < MIN_PROB_SEND or not citas:
                 continue
             valid.append({**r, "fav": fav, "rating": rating, "details": details,
                           "prob": prob, "categoria": cat, "citas": citas})
 
     if not valid:
-        log.info("Bloque %s sin picks con datos verificados", target)
+        log.info("Bloque %s sin picks con citas verificadas", target)
         return None, None, 0
 
     valid.sort(key=lambda x: (x["prob"], x["rating"]), reverse=True)
@@ -346,6 +375,7 @@ def select_best_pick_for_current_blocks():
     log.info("Pick verificado %s -> %s (%d%%) citas=%d", target, best["fav"], prob, len(best["citas"]))
     return best, flow, prob
 
+
 # ---------------- MENSAJE ----------------
 def format_message(p, flow, mins, prob):
     ko = datetime.fromtimestamp(p["start_ts"], TZ).strftime("%I:%M %p").lstrip("0")
@@ -357,7 +387,6 @@ def format_message(p, flow, mins, prob):
     else:
         stake = str(int(max(5, min(8, round(prob / 10)))))
         header = f"🏓 <b>TT ELITE - PICK ({prob}%)</b>"
-
     lines = [
         header,
         f"🏆 <b>{p['fav']}</b>",
@@ -380,6 +409,7 @@ def format_message(p, flow, mins, prob):
         lines.append(f"🔗 Fuentes: {len(citas)} URL(s) verificadas")
     return "\n".join(lines)
 
+
 async def send_pick(app, p, flow, mins, prob):
     text = format_message(p, flow, mins, prob)
     kb = [[InlineKeyboardButton("📤 Enviar", switch_inline_query=text)]]
@@ -391,6 +421,7 @@ async def send_pick(app, p, flow, mins, prob):
         except Exception as e:
             log.warning("No enviado a %s: %s", cid, e)
 
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -399,9 +430,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id=update.effective_chat.id,
                                        text="✅ Pick enviado", parse_mode="HTML")
 
+
 async def run_cycle(app):
     await asyncio.to_thread(fetch_fixtures_only)
-    await asyncio.to_thread(resolve_results)
     best_p, flow, prob = await asyncio.to_thread(select_best_pick_for_current_blocks)
     if best_p and get_all_chat_ids():
         mins = (best_p["start_ts"] - time.time()) / 60
@@ -413,6 +444,7 @@ async def run_cycle(app):
                 (best_p["event_id"], flow, best_p["rating"], best_p["fav"], best_p["player1"],
                  best_p["player2"], best_p["start_ts"], int(time.time()), best_p["details"], best_p["hour_block"]))
 
+
 async def monitor_loop(app: Application):
     while True:
         try:
@@ -421,25 +453,41 @@ async def monitor_loop(app: Application):
             log.error("Bucle: %s", str(e)[:300])
         await asyncio.sleep(POLL_SECONDS)
 
+
 # ---------------- COMANDOS ----------------
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🏓 <b>Bot TT Elite v62 - DeepSeek con búsqueda web</b>\n\n"
-        "• /partidos\n• /estado\n• /resumen\n• /test\n• /analizar A vs B",
+        "🏓 <b>Bot TT Elite v62 - DeepSeek web</b>\n\n"
+        "• /partidos\n• /estado\n• /resumen\n• /test\n• /analizar A vs B\n• /websupport (test búsqueda web)",
         parse_mode="HTML")
+
 
 async def cmd_test(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ds = "✅ conectado" if deepseek_client else "⚠️ sin key"
+    ws = "✅ soportada" if WEB_SEARCH_OK else "⚠️ NO soportada (modo seguro)"
     await update.message.reply_text(
-        f"✅ v62\nDeepSeek: {ds} ({DEEPSEEK_MODEL})\nBúsqueda web: deepseek_web_search activada\n"
-        f"Regla: sin citas → no se envía pick",
+        f"✅ v62\nDeepSeek: {ds}\nBúsqueda web: {ws}\nRegla: sin citas → no se envía pick",
         parse_mode="HTML")
+
+
+async def cmd_websupport(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🔍 Probando tools de búsqueda web...")
+    ok = await asyncio.to_thread(verify_web_search_support)
+    global WEB_SEARCH_OK
+    WEB_SEARCH_OK = ok
+    await update.message.reply_text(
+        f"{'✅ Búsqueda web SOPORTADA' if ok else '⚠️ Búsqueda web NO soportada — modo seguro activado'}",
+        parse_mode="HTML")
+
 
 async def cmd_estado(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     init_db()
     with db() as c:
         n = c.execute("SELECT COUNT(*) FROM fixtures WHERE start_ts>?", (int(time.time()),)).fetchone()[0]
-    await update.message.reply_text(f"🟢 v62 activo\nPartidos futuros: {n}", parse_mode="HTML")
+    await update.message.reply_text(
+        f"🟢 v62 activo\nPartidos futuros: {n}\nModo: {'normal' if WEB_SEARCH_OK else 'SEGURO (no envía picks)'}",
+        parse_mode="HTML")
+
 
 async def cmd_resumen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     init_db()
@@ -452,6 +500,7 @@ async def cmd_resumen(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         lines.append(f"• {r['flow']}: {r['h'] or 0}/{r['n']}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def cmd_partidos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     init_db()
@@ -467,6 +516,7 @@ async def cmd_partidos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append(f"• <b>{hh}</b> | {r['player1']} vs {r['player2']}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
+
 async def cmd_analizar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     args = ctx.args
     text = " ".join(args) if args else ""
@@ -477,43 +527,59 @@ async def cmd_analizar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     fav, rating, prob, details, _ = await asyncio.to_thread(analizar_partido, p1, p2, int(time.time()))
     parsed = parse_details(details)
     if not parsed.get("citas"):
-        await update.message.reply_text("⚠️ Sin citas web verificables. No se envía pick.")
+        await update.message.reply_text(
+            f"⚠️ Sin citas web verificables.\nMotivo: {parsed.get('razon_clave','?')}\nNo se envía pick.",
+            parse_mode="HTML")
         return
     p = {"fav": fav, "player1": p1, "player2": p2, "start_ts": int(time.time()) + 3600, "details": details}
     msg = format_message(p, "normal" if prob < STAKE_ACIERTO_MIN else "acierto", 60, prob)
     await update.message.reply_text(msg, parse_mode="HTML")
+
 
 # ---------------- WEB ----------------
 @web.get("/")
 def home():
     return "TT Elite v62 Activo", 200
 
+
 @web.get("/health")
 def health():
-    return jsonify({"status": "ok", "engine": "deepseek-web"}), 200
+    return jsonify({"status": "ok", "web_search": WEB_SEARCH_OK}), 200
+
 
 def run_web():
     port = int(os.getenv("PORT", "10000"))
     web.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
+
 async def post_init(app: Application):
+    global WEB_SEARCH_OK
+    log.info("Verificando soporte de búsqueda web en la API...")
+    WEB_SEARCH_OK = await asyncio.to_thread(verify_web_search_support)
+    if WEB_SEARCH_OK:
+        log.info("✅ Búsqueda web OK. Bot en modo normal.")
+    else:
+        log.warning("⚠️ Búsqueda web NO soportada. Bot en MODO SEGURO: no enviará picks hasta que la API la acepte.")
     await asyncio.to_thread(fetch_fixtures_only)
     app.create_task(monitor_loop(app))
+
 
 def main():
     if not TOKEN or not CHAT_ID:
         raise RuntimeError("Falta TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID")
-    if not deepseek_client or "PEGA-TU-CLAVE" in DEEPSEEK_API_KEY:
-        raise RuntimeError("❌ Falta la API KEY de DeepSeek en la línea DEEPSEEK_API_KEY.")
+    if not deepseek_client:
+        raise RuntimeError("❌ Falta la API KEY de DeepSeek.")
     init_db()
     threading.Thread(target=run_web, daemon=True).start()
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
-    for name, fn in [("start", cmd_start), ("test", cmd_test), ("estado", cmd_estado),
-                     ("resumen", cmd_resumen), ("partidos", cmd_partidos), ("analizar", cmd_analizar)]:
+    for name, fn in [("start", cmd_start), ("test", cmd_test), ("websupport", cmd_websupport),
+                     ("estado", cmd_estado), ("resumen", cmd_resumen),
+                     ("partidos", cmd_partidos), ("analizar", cmd_analizar)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(button_callback))
-    log.info("Iniciando TT Elite v62 con búsqueda web DeepSeek")
+    log.info("Iniciando TT Elite v62")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
